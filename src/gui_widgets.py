@@ -13,7 +13,7 @@ class ActivityLog(QTextEdit):
     def __init__(self):
         super().__init__(objectName="ActivityLog", readOnly=True)
         self.setMinimumHeight(42)
-        self.setPlaceholderText("Загрузок пока нет")
+        self.setPlaceholderText("Записей пока нет")
         self.entries = deque(maxlen=500)
         self.document().setMaximumBlockCount(self.entries.maxlen)
 
@@ -179,6 +179,9 @@ class _DownloadRowWidget(QFrame):
         self.status = QLabel(objectName="QueueStatus")
         self.status.hide()
         header.addWidget(self.status)
+        self.resume_btn = QPushButton("Возобновить")
+        self.resume_btn.hide()
+        header.addWidget(self.resume_btn)
         self.delete_btn = QPushButton("Удалить", objectName="Danger")
         self.delete_btn.clicked.connect(lambda: remove_callback(self))
         header.addWidget(self.delete_btn)

@@ -58,7 +58,8 @@ class MainWindow(QMainWindow):
         self.queue_rows = None
         self.pending_rows = []
         self.active_row = None
-        self.close_after_queue = False
+        self.merge_running = False
+        self.close_after_work = False
         self.settings = QSettings(GITHUB_OWNER, "StreamVideoDownloader")
 
         self.init_ui()
@@ -67,13 +68,17 @@ class MainWindow(QMainWindow):
         self.check_for_updates()
 
     def closeEvent(self, event):
-        if self.queue_rows is None:
+        if not self.working:
             super().closeEvent(event)
             return
         event.ignore()
-        self.close_after_queue = True
+        self.close_after_work = True
         if not self.logic.control.cancelled:
             self.on_cancel_clicked()
+
+    @property
+    def working(self):
+        return self.queue_rows is not None or self.merge_running
 
     def init_ui(self):
         central_widget = QWidget(objectName="AppSurface")
@@ -100,6 +105,8 @@ class MainWindow(QMainWindow):
             "Фильмы", "Добавить фильм", self.add_movie_row)
         self.add_ep_btn, self.scroll_area_series_layout = self.add_download_page(
             "Сериалы", "Добавить серию", self.add_episode_row)
+        self.merge_page = self.build_merge_page()
+        self.tabs.addTab(self.merge_page, "Объединение")
 
         self.tab_instructions = QWidget()
         inst_main_layout = QVBoxLayout(self.tab_instructions)
@@ -230,7 +237,7 @@ class MainWindow(QMainWindow):
         self.nav_buttons = []
         for section, entries in (
             ("ЗАГРУЗКИ", (("Фильмы", "movie"), ("Сериалы", "series"))),
-            ("ПРИЛОЖЕНИЕ", (("Инструкция", "guide"), ("О программе", "info"))),
+            ("ПРИЛОЖЕНИЕ", (("Объединение", "merge"), ("Инструкция", "guide"), ("О программе", "info"))),
         ):
             if self.nav_buttons:
                 nav_layout.addSpacing(20)
@@ -300,6 +307,45 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(page, title)
         return add_button, rows
 
+    def build_merge_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(18)
+        layout.addWidget(QLabel("Объединение видео и субтитров", objectName="PageTitle"))
+
+        self.merge_form = QFrame(objectName="Card")
+        form = QVBoxLayout(self.merge_form)
+        form.setContentsMargins(18, 12, 18, 16)
+        form.setSpacing(10)
+        self.merge_video = self.add_file_picker(
+            form, "Видеофайл", "Видео (*.mp4 *.mkv *.mov *.m4v *.webm *.avi *.ts);;Все файлы (*)")
+        self.merge_subtitles = self.add_file_picker(form, "Файл субтитров", "Субтитры (*.srt *.vtt)")
+        layout.addWidget(self.merge_form)
+        layout.addStretch()
+        return page
+
+    def add_file_picker(self, form, title, filters):
+        field = QLineEdit(readOnly=True)
+        label = QLabel(title, objectName="FieldLabel")
+        label.setBuddy(field)
+        form.addWidget(label)
+        row = QHBoxLayout()
+        row.addWidget(field, 1)
+        button = QPushButton("Выбрать…")
+        button.setAccessibleName(f"Выбрать {title.lower()}")
+        button.clicked.connect(lambda: self.choose_local_file(field, title, filters))
+        row.addWidget(button)
+        form.addLayout(row)
+        return field
+
+    def choose_local_file(self, field, title, filters):
+        start = field.text() or self.merge_video.text() or self.dir_input.text()
+        path, _ = QFileDialog.getOpenFileName(self, title, start, filters)
+        if path:
+            field.setText(path)
+            field.setToolTip(path)
+
     def build_about_page(self):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -336,7 +382,7 @@ class MainWindow(QMainWindow):
         activity_layout.setContentsMargins(16, 8, 16, 8)
         activity_layout.setSpacing(2)
         activity_header = QHBoxLayout()
-        activity_header.addWidget(QLabel("Журнал загрузок", objectName="ActivityTitle"), 1)
+        activity_header.addWidget(QLabel("Журнал", objectName="ActivityTitle"), 1)
         self.log_toggle = QPushButton("Свернуть", objectName="Quiet", checkable=True, checked=True)
         self.log_toggle.toggled.connect(self.toggle_log)
         activity_header.addWidget(self.log_toggle)
@@ -400,7 +446,10 @@ class MainWindow(QMainWindow):
 
     def show_page(self, index):
         self.nav_group.button(index).setChecked(True)
-        self.splitter.widget(1).setVisible(index < 2 or self.queue_rows is not None)
+        merge_page = self.tabs.currentWidget() is self.merge_page
+        self.splitter.widget(1).setVisible(index < 2 or merge_page or self.working)
+        self.download_btn.setText("Объединить в MKV" if merge_page else "Начать загрузку")
+        self.download_btn.setIcon(symbol("merge" if merge_page else "download", "#ffffff"))
 
     def change_appearance(self, button_id=None):
         scheme = Qt.ColorScheme(self.theme_group.checkedId())
@@ -431,7 +480,6 @@ class MainWindow(QMainWindow):
         for button in (self.add_movie_btn, self.add_ep_btn):
             button.setIcon(symbol("plus", colors["text"]))
             button.setIconSize(QSize(18, 18))
-        self.download_btn.setIcon(symbol("download", "#ffffff"))
         self.download_btn.setIconSize(QSize(18, 18))
         self.folder_icon.setPixmap(symbol("folder", colors["secondary"]).pixmap(QSize(25, 25)))
         scroll = self.inst_browser.verticalScrollBar()
@@ -443,6 +491,7 @@ class MainWindow(QMainWindow):
     def add_movie_row(self):
         """Добавляет карточку фильма."""
         row = MovieRowWidget(self.remove_movie_row)
+        row.resume_btn.clicked.connect(lambda: self.on_resume_download_clicked(row))
         self.scroll_area_movie_layout.addWidget(row)
         self.movie_rows.append(row)
         if self.queue_rows is self.movie_rows:
@@ -462,12 +511,14 @@ class MainWindow(QMainWindow):
             self.pending_rows.remove(row_widget)
         row_widget.hide()
         row_widget.cancel_quality_search()
+        self.logic.discard_download(row_widget)
         row_widget.deleteLater()
         self.update_row_positions(self.movie_rows)
 
     def add_episode_row(self):
         """Добавляет карточку серии."""
         row = EpisodeRowWidget(self.remove_episode_row)
+        row.resume_btn.clicked.connect(lambda: self.on_resume_download_clicked(row))
         self.scroll_area_series_layout.addWidget(row)
         self.episode_rows.append(row)
         if self.queue_rows is self.episode_rows:
@@ -487,6 +538,7 @@ class MainWindow(QMainWindow):
             self.pending_rows.remove(row_widget)
         row_widget.hide()
         row_widget.cancel_quality_search()
+        self.logic.discard_download(row_widget)
         row_widget.deleteLater()
         self.update_row_positions(self.episode_rows)
 
@@ -516,7 +568,10 @@ class MainWindow(QMainWindow):
             self.dir_input.setText(selected_directory)
 
     def on_download_clicked(self):
-        if self.queue_rows is not None:
+        if self.working:
+            return
+        if self.tabs.currentWidget() is self.merge_page:
+            self.on_merge_clicked()
             return
         page = self.tabs.currentIndex()
         if page not in (0, 1):
@@ -528,6 +583,17 @@ class MainWindow(QMainWindow):
                 self.append_log(f"Укажите ссылку на видео или субтитры в карточке «{row.title.text()}».", "warning")
                 return
 
+        self.start_download_queue(rows)
+
+    def on_resume_download_clicked(self, row):
+        if self.working:
+            return
+        if not self.logic.can_resume_download(row, row.download_options(), self.dir_input.text().strip()):
+            self.append_log("Для возобновления верните прежнюю ссылку, качество и папку сохранения.", "warning")
+            return
+        self.start_download_queue([row], resume=True)
+
+    def start_download_queue(self, rows, resume=False):
         self.queue_rows = rows
         self.pending_rows = []
         for row in rows:
@@ -535,18 +601,37 @@ class MainWindow(QMainWindow):
         self.queue_dir = self.dir_input.text().strip()
         self.queue_position = 0
         self.queue_has_errors = False
+        self.start_work(pausable=True)
+        self.start_next_download(resume)
+
+    def on_merge_clicked(self):
+        video_path, sub_path = self.merge_video.text(), self.merge_subtitles.text()
+        if not (video_path and sub_path):
+            self.append_log("Выберите видеофайл и файл субтитров.", "warning")
+            return
+        self.merge_running = True
+        self.merge_form.setEnabled(False)
+        self.start_work(pausable=False)
+        self.progress_label.setText("Объединение видео и субтитров…")
+        self.progress_label.show()
+        self.progress_bar.show()
+        self.logic.start_merge(video_path, sub_path, self.dir_input.text())
+
+    def start_work(self, pausable):
         self.logic.start_queue()
         self.browse_btn.setEnabled(False)
         self.download_btn.hide()
-        self.pause_btn.show()
+        self.pause_btn.setVisible(pausable)
         self.cancel_btn.show()
-        self.start_next_download()
+        self.progress_bar.setRange(0, 100 if pausable else 0)
+        for row in self.movie_rows + self.episode_rows:
+            row.resume_btn.setEnabled(False)
 
     def enqueue_row(self, row):
         row.set_download_status("В очереди")
         self.pending_rows.append(row)
 
-    def start_next_download(self):
+    def start_next_download(self, resume=False):
         if self.logic.control.paused:
             return
         if not self.pending_rows:
@@ -572,8 +657,8 @@ class MainWindow(QMainWindow):
         total = self.queue_position + len(self.pending_rows)
         title = item['output_name'] or row.title.text()
         self.append_log(f"{self.queue_position} из {total} · {title}", "start")
-        self.update_progress(0, "Подготовка")
-        self.logic.start_download(item, self.queue_dir)
+        self.update_progress(0, "Возобновление" if resume else "Подготовка")
+        self.logic.start_download(item, self.queue_dir, row, resume)
 
     def check_for_updates(self):
         """Запускает фоновую проверку обновлений на GitHub."""
@@ -648,18 +733,26 @@ class MainWindow(QMainWindow):
             self.pause_queue(message)
 
     def on_cancel_clicked(self):
-        if self.queue_rows is None:
+        if not self.working:
             return
         self.cancel_btn.setEnabled(False)
         self.pause_btn.setEnabled(False)
         self.logic.cancel()
-        self.progress_label.setText("Остановка загрузки…")
-        if self.active_row is None:
+        self.progress_label.setText("Остановка…")
+        if not self.merge_running and self.active_row is None:
             self.finish_queue()
 
     def handle_download_done(self, status):
+        if self.merge_running:
+            self.merge_running = False
+            self.merge_form.setEnabled(True)
+            if status == "cancelled":
+                self.append_log("Объединение отменено")
+            self.finish_work()
+            return
         row = self.active_row
         row.setEnabled(True)
+        row.resume_btn.setVisible(self.logic.has_saved_download(row))
         row.set_download_status({"success": "Готово", "error": "Ошибка", "cancelled": "Отменено"}[status])
         self.active_row = None
         self.queue_has_errors |= status == 'error'
@@ -680,6 +773,11 @@ class MainWindow(QMainWindow):
             row.set_download_status("")
         self.pending_rows.clear()
         self.queue_rows = None
+        self.finish_work()
+
+    def finish_work(self):
+        for row in self.movie_rows + self.episode_rows:
+            row.resume_btn.setEnabled(True)
         self.browse_btn.setEnabled(True)
         self.download_btn.show()
         self.pause_btn.setText("Пауза")
@@ -689,7 +787,7 @@ class MainWindow(QMainWindow):
         for widget in (self.progress_label, self.progress_percent, self.progress_bar):
             widget.hide()
         self.show_page(self.tabs.currentIndex())
-        if self.close_after_queue:
+        if self.close_after_work:
             QTimer.singleShot(0, self.close)
 
     def manual_check_for_updates(self):

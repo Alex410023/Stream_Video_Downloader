@@ -10,7 +10,7 @@ from urllib.parse import urljoin, urlsplit
 
 from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
 
-from src.config import VIDEO_HTTP_HEADERS
+from src.config import HLS_HTTP_HEADERS
 
 
 COMMON_HEIGHTS = (1080, 720, 480, 2160, 1440, 576, 540, 360, 240, 144, 4320)
@@ -28,7 +28,7 @@ def is_hls_url(url):
 
 
 def _read_playlist(url, cancelled=lambda: False):
-    request = urllib.request.Request(url, headers=VIDEO_HTTP_HEADERS)
+    request = urllib.request.Request(url, headers=HLS_HTTP_HEADERS)
     for attempt in range(2):
         if cancelled():
             break

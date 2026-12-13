@@ -207,6 +207,11 @@ def symbol(name, color, tile=None):
         painter.drawRoundedRect(QRectF(2, 3, 16, 11), 2, 2)
         line((10, 14), (10, 17))
         line((6.5, 17), (13.5, 17))
+    elif name == "merge":
+        painter.drawRoundedRect(QRectF(2, 3, 16, 14), 2.4, 2.4)
+        line((5, 10), (9, 10))
+        line((12, 10), (15, 10))
+        line((5, 13), (15, 13))
     elif name == "guide":
         painter.drawRoundedRect(QRectF(4, 2, 12, 16), 2, 2)
         line((7, 7), (13, 7))

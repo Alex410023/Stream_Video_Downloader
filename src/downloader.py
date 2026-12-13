@@ -8,14 +8,16 @@ import tempfile
 import threading
 import time
 import urllib.request
+from contextlib import nullcontext
 from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import yt_dlp
-from yt_dlp.utils import format_bytes
+from yt_dlp.networking.exceptions import HTTPError as YoutubeDLHTTPError
+from yt_dlp.utils import DownloadError, format_bytes
 
-from src.config import VIDEO_HTTP_HEADERS
+from src.config import HLS_HTTP_HEADERS, VIDEO_HTTP_HEADERS
 
 
 class DownloadCancelled(Exception):
@@ -38,6 +40,11 @@ class DownloadControl:
             self.cancelled = True
             self._condition.notify_all()
 
+    def wait(self, seconds):
+        with self._condition:
+            self._condition.wait_for(lambda: self.cancelled, timeout=seconds)
+        self.checkpoint()
+
     def checkpoint(self, on_pause=None, on_resume=None):
         with self._condition:
             if self.paused and not self.cancelled:
@@ -53,11 +60,29 @@ class DownloadControl:
 class _ControlledYoutubeDL(yt_dlp.YoutubeDL):
     def __init__(self, options, control):
         self.control = control
+        self.missing_resource = None
         super().__init__(options)
 
     def urlopen(self, request):
-        self.control.checkpoint()
-        return super().urlopen(request)
+        playlist_attempts = 5
+        for attempt in range(1, playlist_attempts + 1):
+            self.control.checkpoint()
+            self.missing_resource = None
+            try:
+                return super().urlopen(request)
+            except YoutubeDLHTTPError as error:
+                if error.status != 404:
+                    raise
+                url = error.response.url
+                if attempt == playlist_attempts or not _is_playlist_url(url):
+                    self.missing_resource = Path(urlsplit(url).path).name
+                    raise
+                error.close()
+                self.control.wait(attempt)
+
+
+def _is_playlist_url(url):
+    return urlsplit(url).path.lower().endswith('.m3u8')
 
 
 def get_ffmpeg_path():
@@ -71,11 +96,11 @@ def get_ffmpeg_path():
     return shutil.which('ffmpeg', path=search_path) or bundled
 
 
-def _available_base(directory, name):
+def _available_base(directory, name, suffixes=(".mp4", ".mkv", ".vtt", ".srt")):
     base = Path(directory, name)
     candidate = base
     number = 1
-    while any(Path(f"{candidate}{suffix}").exists() for suffix in (".mp4", ".mkv", ".vtt", ".srt")):
+    while any(os.path.lexists(f"{candidate}{suffix}") for suffix in suffixes):
         candidate = base.with_name(f"{base.name} ({number})")
         number += 1
     return candidate
@@ -93,7 +118,7 @@ def _download_subtitles(url, destination, control):
             output.write(chunk)
 
 
-def _download_video(url, path, height, ffmpeg_path, control, on_progress):
+def _download_video(url, path, height, ffmpeg_path, control, on_progress, on_log):
     last_update = 0.0
 
     def progress_hook(status):
@@ -112,12 +137,15 @@ def _download_video(url, path, height, ffmpeg_path, control, on_progress):
         on_progress(min(100, int(current * 100 / total)), f"{volume} · {speed}" if speed else volume)
 
     limit = height if height and height != 'best' else 1080
+    hls = _is_playlist_url(url)
     options = {
         'format': f'bestvideo[height<={limit}]+bestaudio/best[height<={limit}]/best',
         'outtmpl': str(path),
         'merge_output_format': 'mp4',
-        'concurrent_fragment_downloads': 10,
         'retries': 10,
+        'fragment_retries': 5,
+        'retry_sleep_functions': {'fragment': lambda n: n + 1},
+        'skip_unavailable_fragments': False,
         'socket_timeout': 15,
         'nocheckcertificate': True,
         'quiet': True,
@@ -125,28 +153,43 @@ def _download_video(url, path, height, ffmpeg_path, control, on_progress):
         'no_warnings': True,
         'progress_hooks': [progress_hook],
         'postprocessor_hooks': [lambda _: control.checkpoint()],
-        'http_headers': VIDEO_HTTP_HEADERS.copy(),
+        'http_headers': (HLS_HTTP_HEADERS if hls else VIDEO_HTTP_HEADERS).copy(),
     }
     if ffmpeg_path:
         options['ffmpeg_location'] = ffmpeg_path
 
-    control.checkpoint()
-    with _ControlledYoutubeDL(options, control) as ydl:
-        if ydl.download([url]) or not path.is_file():
-            control.checkpoint()
-            raise RuntimeError("Не удалось сохранить видео")
+    retry_delays = (15, 45, None) if hls else (None,)
+    for delay in retry_delays:
+        control.checkpoint()
+        with _ControlledYoutubeDL(options, control) as ydl:
+            try:
+                if ydl.download([url]) or not path.is_file():
+                    raise RuntimeError("Не удалось сохранить видео")
+                return
+            except DownloadError as error:
+                resource = ydl.missing_resource
+                if not resource:
+                    raise
+                if delay is None:
+                    raise RuntimeError(f"HTTP 404 при скачивании {resource}") from error
+        on_log(f"HTTP 404 · {resource}. Повтор через {delay} с.", "warning")
+        # yt-dlp resumes from its .part and .ytdl files in the same directory.
+        control.wait(delay)
 
 
-def download_item(item, download_dir, on_log, on_progress, control):
+def download_item(item, download_dir, on_log, on_progress, control, workspace=None):
     video_url = item['video_url']
     sub_url = item['sub_url']
     url_path = urlsplit(video_url or sub_url).path
     name = item['output_name'] or Path(url_path).stem or ('Видео' if video_url else 'Субтитры')
     control.checkpoint()
     ffmpeg_path = get_ffmpeg_path()
-    with tempfile.TemporaryDirectory(prefix='.stream-', dir=download_dir) as temp_dir:
+    directory_context = (tempfile.TemporaryDirectory(prefix='.stream-', dir=download_dir)
+                         if workspace is None else nullcontext(workspace))
+    with directory_context as temp_dir:
         directory = Path(temp_dir)
         video_path = directory / 'video.mp4'
+        video_ready = directory / '.video-ready'
         sub_extension = '.srt' if '.srt' in sub_url.lower() else '.vtt'
         sub_path = directory / f'subtitles{sub_extension}'
         subtitle_failed = False
@@ -161,9 +204,11 @@ def download_item(item, download_dir, on_log, on_progress, control):
                 subtitle_failed = True
                 on_log(f"Субтитры недоступны: {error}", "warning")
 
-        if video_url:
+        if video_url and not (video_ready.is_file() and video_path.is_file()):
             on_log("Скачивание видео", "info")
-            _download_video(video_url, video_path, item.get('selected_height'), ffmpeg_path, control, on_progress)
+            _download_video(video_url, video_path, item.get('selected_height'), ffmpeg_path, control,
+                            on_progress, on_log)
+            video_ready.touch()
 
         control.checkpoint()
         output_base = _available_base(download_dir, name)
@@ -191,13 +236,31 @@ def download_item(item, download_dir, on_log, on_progress, control):
         return not subtitle_failed
 
 
+def merge_local_files(video_path, sub_path, download_dir, on_log, on_progress, control):
+    video_path, sub_path = Path(video_path), Path(sub_path)
+    if not video_path.is_file():
+        raise FileNotFoundError("Видеофайл недоступен")
+    if not sub_path.is_file():
+        raise FileNotFoundError("Файл субтитров недоступен")
+    if sub_path.suffix.lower() not in (".srt", ".vtt"):
+        raise ValueError("Выберите субтитры в формате SRT или VTT")
+
+    output_base = _available_base(download_dir, video_path.stem, (".mkv",))
+    output = Path(f"{output_base}.mkv")
+    on_log("Объединение видео и субтитров", "info")
+    _merge_subtitles(get_ffmpeg_path(), video_path, sub_path, output, control=control)
+    on_progress(100, "")
+    on_log(f"Сохранено в {output}", "success")
+    return True
+
+
 def _merge_subtitles(ffmpeg_path, video_path, sub_path, final_mkv, offset=0, control=None):
     if not ffmpeg_path:
         raise FileNotFoundError("FFmpeg не найден")
     if control is None:
         control = DownloadControl()
 
-    with tempfile.TemporaryDirectory(dir=Path(video_path).parent) as temp_dir:
+    with tempfile.TemporaryDirectory(prefix='.stream-', dir=Path(final_mkv).parent) as temp_dir:
         temp_dir = Path(temp_dir)
         temp_output = temp_dir / 'output.mkv'
         ffmpeg = [ffmpeg_path, '-nostdin', '-hide_banner', '-loglevel', 'error']
@@ -218,7 +281,12 @@ def _merge_subtitles(ffmpeg_path, video_path, sub_path, final_mkv, offset=0, con
             '-c', 'copy', '-c:s', 'subrip', '-avoid_negative_ts', 'disabled', str(temp_output),
         ], control)
         control.checkpoint()
-        temp_output.replace(final_mkv)
+        final_mkv.touch(exist_ok=False)
+        try:
+            temp_output.replace(final_mkv)
+        except OSError:
+            final_mkv.unlink()
+            raise
 
 
 def _run_ffmpeg(command, control):

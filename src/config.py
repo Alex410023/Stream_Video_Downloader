@@ -8,8 +8,12 @@ VIDEO_HTTP_HEADERS = {
     'Referer': 'https://inoriginal.cc',
     'Origin': 'https://inoriginal.cc',
 }
+HLS_HTTP_HEADERS = {
+    **VIDEO_HTTP_HEADERS,
+    'Accept': 'application/vnd.apple.mpegurl, */*;q=0.8',
+}
 
 # Настройки обновления (для связи с GitHub)
-CURRENT_VERSION = "v1.2.0"
+CURRENT_VERSION = "v1.2.1"
 GITHUB_OWNER = "Alex410023"
 GITHUB_REPO = "Stream_Video_Downloader"
