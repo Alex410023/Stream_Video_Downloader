@@ -1,5 +1,4 @@
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -106,16 +105,47 @@ def _available_base(directory, name, suffixes=(".mp4", ".mkv", ".vtt", ".srt")):
     return candidate
 
 
-def _download_subtitles(url, destination, control):
+_output_lock = threading.Lock()
+
+
+def _save_download(download_dir, name, source, subtitles=None):
+    # Keep name selection and file moves together when downloads finish concurrently.
+    with _output_lock:
+        base = _available_base(download_dir, name)
+        output = Path(f"{base}{source.suffix}")
+        source.replace(output)
+        if subtitles is not None:
+            subtitles.replace(f"{base}{subtitles.suffix}")
+        return output
+
+
+def _report_progress(on_progress, current, total, speed, estimated=False, percent=-1):
+    volume = format_bytes(current)
+    if total:
+        volume += f" из {'≈' if estimated else ''}{format_bytes(total)}"
+        percent = min(100, int(current * 100 / total))
+    if speed is not None:
+        volume += f" · {format_bytes(speed)}/с"
+    on_progress(percent, volume)
+
+
+def _download_subtitles(url, destination, control, on_progress):
     request = urllib.request.Request(url, headers=VIDEO_HTTP_HEADERS)
     control.checkpoint()
     with urllib.request.urlopen(request, timeout=15) as response, destination.open('wb') as output:
+        total = getattr(response, 'length', None)
+        started = last_update = time.monotonic()
         while True:
             control.checkpoint()
             chunk = response.read1(64 * 1024)
             if not chunk:
                 break
             output.write(chunk)
+            now = time.monotonic()
+            if on_progress and now - last_update >= 0.15:
+                last_update = now
+                current = output.tell()
+                _report_progress(on_progress, current, total, current / (now - started))
 
 
 def _download_video(url, path, height, ffmpeg_path, control, on_progress, on_log):
@@ -128,13 +158,15 @@ def _download_video(url, path, height, ffmpeg_path, control, on_progress, on_log
         if status['status'] != 'downloading' or now - last_update < 0.15:
             return
         current = status.get('downloaded_bytes') or 0
-        total = status.get('total_bytes') or status.get('total_bytes_estimate')
-        if not total:
-            return
+        total = status.get('total_bytes')
+        estimate = status.get('total_bytes_estimate')
         last_update = now
-        speed = re.sub(r'\x1b\[[0-9;]*m', '', status.get('_speed_str') or '').strip()
-        volume = f"{format_bytes(current)} из {format_bytes(total)}"
-        on_progress(min(100, int(current * 100 / total)), f"{volume} · {speed}" if speed else volume)
+        speed = status.get('speed')
+        if speed is None and status.get('elapsed'):
+            speed = current / status['elapsed']
+        index, count = status.get('fragment_index'), status.get('fragment_count')
+        percent = min(100, int(index * 100 / count)) if index is not None and count else -1
+        _report_progress(on_progress, current, total or estimate, speed, estimated=not total, percent=percent)
 
     limit = height if height and height != 'best' else 1080
     hls = _is_playlist_url(url)
@@ -177,11 +209,15 @@ def _download_video(url, path, height, ffmpeg_path, control, on_progress, on_log
         control.wait(delay)
 
 
+def download_name(item):
+    url_path = urlsplit(item['video_url'] or item['sub_url']).path
+    return item['output_name'] or Path(url_path).stem or ('Видео' if item['video_url'] else 'Субтитры')
+
+
 def download_item(item, download_dir, on_log, on_progress, control, workspace=None):
     video_url = item['video_url']
     sub_url = item['sub_url']
-    url_path = urlsplit(video_url or sub_url).path
-    name = item['output_name'] or Path(url_path).stem or ('Видео' if video_url else 'Субтитры')
+    name = download_name(item)
     control.checkpoint()
     ffmpeg_path = get_ffmpeg_path()
     directory_context = (tempfile.TemporaryDirectory(prefix='.stream-', dir=download_dir)
@@ -195,8 +231,9 @@ def download_item(item, download_dir, on_log, on_progress, control, workspace=No
         subtitle_failed = False
         if sub_url:
             on_log("Скачивание субтитров", "info")
+            on_progress(0, "Скачивание субтитров")
             try:
-                _download_subtitles(sub_url, sub_path, control)
+                _download_subtitles(sub_url, sub_path, control, None if video_url else on_progress)
             except (OSError, HTTPException, ValueError) as error:
                 control.checkpoint()
                 if not video_url:
@@ -206,30 +243,27 @@ def download_item(item, download_dir, on_log, on_progress, control, workspace=No
 
         if video_url and not (video_ready.is_file() and video_path.is_file()):
             on_log("Скачивание видео", "info")
+            on_progress(0, "Подготовка видео")
             _download_video(video_url, video_path, item.get('selected_height'), ffmpeg_path, control,
                             on_progress, on_log)
             video_ready.touch()
 
         control.checkpoint()
-        output_base = _available_base(download_dir, name)
         if video_url and sub_url and not subtitle_failed:
-            output = Path(f"{output_base}.mkv")
+            merged = directory / 'merged.mkv'
             on_log("Объединение видео и субтитров", "info")
+            on_progress(100, "Объединение видео и субтитров")
             try:
-                _merge_subtitles(ffmpeg_path, video_path, sub_path, output, item.get('subtitle_offset', 0), control)
+                _merge_subtitles(ffmpeg_path, video_path, sub_path, merged, item.get('subtitle_offset', 0), control)
             except (OSError, subprocess.CalledProcessError) as error:
                 control.checkpoint()
                 detail = (getattr(error, 'stderr', None) or str(error)).strip()
                 on_log(f"Ошибка склейки: {detail}. Видео и субтитры сохранены отдельно.", "error")
-                video_path.replace(f"{output_base}.mp4")
-                sub_path.replace(f"{output_base}{sub_extension}")
+                _save_download(download_dir, name, video_path, sub_path)
                 return False
-        elif video_url:
-            output = Path(f"{output_base}.mp4")
-            video_path.replace(output)
+            output = _save_download(download_dir, name, merged)
         else:
-            output = Path(f"{output_base}{sub_extension}")
-            sub_path.replace(output)
+            output = _save_download(download_dir, name, video_path if video_url else sub_path)
 
         on_progress(100, "")
         on_log(f"Сохранено: {output.name}", "success")

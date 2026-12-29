@@ -12,7 +12,8 @@ from PyQt6.QtGui import QFontDatabase, QPalette
 from src.config import DEFAULT_DOWNLOAD_DIR, CURRENT_VERSION, GITHUB_OWNER, GITHUB_REPO
 from src.updater import UpdateChecker, UpdateDownloader, apply_update_and_restart
 from src.logic import DownloaderLogic
-from src.gui_widgets import ActivityLog, EpisodeRowWidget, GuideBrowser, MovieRowWidget
+from src.downloader import download_name
+from src.gui_widgets import ActivityLog, EpisodeRowWidget, FileProgress, GuideBrowser, MovieRowWidget, ParallelSwitch
 from src.ui_style import DARK, GUIDE_STYLE, LIGHT, STYLE, appearance_preview, symbol
 
 
@@ -29,8 +30,8 @@ def get_asset_path(filename, as_url=True):
 
 class GUISignals(QObject):
     log_signal = pyqtSignal(str, str)
-    progress_signal = pyqtSignal(int, str)
-    done_signal = pyqtSignal(str)
+    progress_signal = pyqtSignal(object, int, str)
+    done_signal = pyqtSignal(object, str)
 
 
 class MainWindow(QMainWindow):
@@ -49,7 +50,7 @@ class MainWindow(QMainWindow):
 
         self.logic = DownloaderLogic(
             on_log=self.signals.log_signal.emit,
-            on_progress=lambda percent, text="": self.signals.progress_signal.emit(percent, text),
+            on_progress=self.signals.progress_signal.emit,
             on_done=self.signals.done_signal.emit
         )
 
@@ -57,7 +58,8 @@ class MainWindow(QMainWindow):
         self.episode_rows = []
         self.queue_rows = None
         self.pending_rows = []
-        self.active_row = None
+        self.active_rows = {}
+        self.parallel_checks = []
         self.merge_running = False
         self.close_after_work = False
         self.settings = QSettings(GITHUB_OWNER, "StreamVideoDownloader")
@@ -291,6 +293,9 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         header.addWidget(QLabel(title, objectName="PageTitle"), 1)
+        parallel = ParallelSwitch()
+        self.parallel_checks.append(parallel)
+        header.addWidget(parallel)
         add_button = QPushButton(action)
         add_button.clicked.connect(callback)
         header.addWidget(add_button)
@@ -423,6 +428,10 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.cancel_btn)
         controls.addLayout(action_row)
 
+        self.file_progress_layout = QVBoxLayout()
+        self.file_progress_layout.setSpacing(10)
+        controls.addLayout(self.file_progress_layout)
+
         progress_row = QHBoxLayout()
         self.progress_label = QLabel(objectName="ProgressText")
         self.progress_label.setWordWrap(True)
@@ -472,6 +481,8 @@ class MainWindow(QMainWindow):
         colors = DARK if dark else LIGHT
         self.setStyleSheet(STYLE.format(**colors))
         self.log_output.set_colors(colors)
+        for checkbox in self.parallel_checks:
+            checkbox.set_colors(colors)
         logo = symbol("download", "#ffffff", colors["accent"])
         self.brand_icon.setPixmap(logo.pixmap(QSize(38, 38)))
         self.about_icon.setPixmap(logo.pixmap(QSize(48, 48)))
@@ -500,7 +511,7 @@ class MainWindow(QMainWindow):
 
     def remove_movie_row(self, row_widget):
         """Удаляет карточку фильма."""
-        if row_widget is self.active_row:
+        if row_widget in self.active_rows:
             return
         if len(self.movie_rows) <= 1:
             self.append_log("Оставьте хотя бы одну карточку.", "warning")
@@ -527,7 +538,7 @@ class MainWindow(QMainWindow):
 
     def remove_episode_row(self, row_widget):
         """Удаляет карточку серии."""
-        if row_widget is self.active_row:
+        if row_widget in self.active_rows:
             return
         if len(self.episode_rows) <= 1:
             self.append_log("Оставьте хотя бы одну карточку.", "warning")
@@ -550,13 +561,29 @@ class MainWindow(QMainWindow):
     def append_log(self, message, level="info"):
         self.log_output.add_entry(message, level)
 
-    def update_progress(self, percent, status_text):
+    def update_progress(self, row, percent, status_text):
+        if row is None:
+            self.show_progress(percent)
+            return
+        if row not in self.active_rows or self.logic.control.cancelled:
+            return
+        self.active_rows[row].set_progress(percent, status_text)
+        if self.logic.control.paused:
+            return
+        row.set_download_status(f"Загрузка · {percent}%" if percent >= 0 else "Загрузка")
+        if self.queue_limit > 1:
+            self.update_queue_progress()
+
+    def update_queue_progress(self):
+        completed = self.queue_position - len(self.active_rows)
+        total = self.queue_position + len(self.pending_rows)
+        progress = sum(widget.bar.value() for widget in self.active_rows.values())
+        self.progress_label.setText(f"Завершено {completed} из {total} · Активных загрузок {len(self.active_rows)}")
+        self.show_progress((completed * 100 + progress) // total)
+
+    def show_progress(self, percent):
         self.progress_bar.setValue(percent)
         self.progress_percent.setText(f"{percent}%")
-        if status_text:
-            self.progress_text = status_text
-        if self.active_row is not None and not self.logic.control.paused and not self.logic.control.cancelled:
-            self.progress_label.setText(f"{self.active_row.title.text()} · {self.progress_text}")
         for widget in (self.progress_label, self.progress_percent, self.progress_bar):
             widget.show()
 
@@ -595,6 +622,8 @@ class MainWindow(QMainWindow):
 
     def start_download_queue(self, rows, resume=False):
         self.queue_rows = rows
+        parallel = self.parallel_checks[self.tabs.currentIndex()].isChecked()
+        self.queue_limit = 3 if parallel and not resume else 1
         self.pending_rows = []
         for row in rows:
             self.enqueue_row(row)
@@ -602,7 +631,7 @@ class MainWindow(QMainWindow):
         self.queue_position = 0
         self.queue_has_errors = False
         self.start_work(pausable=True)
-        self.start_next_download(resume)
+        self.fill_queue(resume)
 
     def on_merge_clicked(self):
         video_path, sub_path = self.merge_video.text(), self.merge_subtitles.text()
@@ -619,6 +648,11 @@ class MainWindow(QMainWindow):
 
     def start_work(self, pausable):
         self.logic.start_queue()
+        # Allow the scrollable queue to shrink enough for all three progress bars.
+        if pausable:
+            self.tabs.setMinimumHeight(140)
+        for checkbox in self.parallel_checks:
+            checkbox.setEnabled(False)
         self.browse_btn.setEnabled(False)
         self.download_btn.hide()
         self.pause_btn.setVisible(pausable)
@@ -631,22 +665,28 @@ class MainWindow(QMainWindow):
         row.set_download_status("В очереди")
         self.pending_rows.append(row)
 
-    def start_next_download(self, resume=False):
-        if self.logic.control.paused:
-            return
-        if not self.pending_rows:
+    def fill_queue(self, resume=False):
+        if not self.pending_rows and not self.active_rows:
             self.finish_queue()
             return
-
-        row = self.pending_rows[0]
-        item = row.download_options()
-        if not (item['video_url'] or item['sub_url']):
-            row.set_download_status("Нужна ссылка")
-            self.pause_queue(f"Добавьте ссылку в карточке «{row.title.text()}» и продолжите загрузку.")
+        if self.logic.control.paused or self.logic.control.cancelled:
             return
 
-        self.pending_rows.pop(0)
-        self.active_row = row
+        while self.pending_rows and len(self.active_rows) < self.queue_limit:
+            row = self.pending_rows[0]
+            item = row.download_options()
+            if not (item['video_url'] or item['sub_url']):
+                row.set_download_status("Нужна ссылка")
+                self.pause_queue(f"Добавьте ссылку в карточке «{row.title.text()}» и продолжите загрузку.")
+                return
+            self.pending_rows.pop(0)
+            self.start_row(row, item, resume)
+
+    def start_row(self, row, item, resume):
+        title = download_name(item)
+        progress = FileProgress(title)
+        self.file_progress_layout.addWidget(progress)
+        self.active_rows[row] = progress
         row.cancel_quality_search()
         row.refresh_quality_btn.setEnabled(True)
         if row.quality_combo.currentText() == "Поиск качества…":
@@ -655,9 +695,8 @@ class MainWindow(QMainWindow):
         row.set_download_status("Загрузка")
         self.queue_position += 1
         total = self.queue_position + len(self.pending_rows)
-        title = item['output_name'] or row.title.text()
         self.append_log(f"{self.queue_position} из {total} · {title}", "start")
-        self.update_progress(0, "Возобновление" if resume else "Подготовка")
+        self.update_progress(row, 0, "Возобновление" if resume else "Подготовка")
         self.logic.start_download(item, self.queue_dir, row, resume)
 
     def check_for_updates(self):
@@ -710,10 +749,10 @@ class MainWindow(QMainWindow):
     def pause_queue(self, message):
         self.logic.pause()
         self.pause_btn.setText("Продолжить")
-        self.progress_text = message
         self.progress_label.setText(message)
-        if self.active_row is not None:
-            self.active_row.set_download_status("Пауза")
+        self.progress_label.show()
+        for row in self.active_rows:
+            row.set_download_status("Пауза")
         self.append_log(message)
 
     def on_pause_clicked(self):
@@ -723,14 +762,12 @@ class MainWindow(QMainWindow):
             self.logic.resume()
             self.pause_btn.setText("Пауза")
             self.append_log("Загрузка возобновлена")
-            if self.active_row is None:
-                self.start_next_download()
-            else:
-                self.active_row.set_download_status("Загрузка")
-                self.update_progress(self.progress_bar.value(), "Загрузка возобновлена")
+            self.progress_label.setVisible(self.queue_limit > 1)
+            for row, progress in self.active_rows.items():
+                self.update_progress(row, progress.percent, "")
+            self.fill_queue()
         else:
-            message = f"{self.active_row.title.text()} · Пауза" if self.active_row else "Очередь на паузе"
-            self.pause_queue(message)
+            self.pause_queue("Очередь на паузе")
 
     def on_cancel_clicked(self):
         if not self.working:
@@ -739,10 +776,11 @@ class MainWindow(QMainWindow):
         self.pause_btn.setEnabled(False)
         self.logic.cancel()
         self.progress_label.setText("Остановка…")
-        if not self.merge_running and self.active_row is None:
+        self.progress_label.show()
+        if not self.merge_running and not self.active_rows:
             self.finish_queue()
 
-    def handle_download_done(self, status):
+    def handle_download_done(self, row, status):
         if self.merge_running:
             self.merge_running = False
             self.merge_form.setEnabled(True)
@@ -750,16 +788,22 @@ class MainWindow(QMainWindow):
                 self.append_log("Объединение отменено")
             self.finish_work()
             return
-        row = self.active_row
+        progress = self.active_rows.pop(row)
+        self.file_progress_layout.removeWidget(progress)
+        progress.hide()
+        progress.deleteLater()
         row.setEnabled(True)
+        row.status.setToolTip("")
         row.resume_btn.setVisible(self.logic.has_saved_download(row))
         row.set_download_status({"success": "Готово", "error": "Ошибка", "cancelled": "Отменено"}[status])
-        self.active_row = None
         self.queue_has_errors |= status == 'error'
         if self.logic.control.cancelled:
-            self.finish_queue()
+            if not self.active_rows:
+                self.finish_queue()
         else:
-            self.start_next_download()
+            self.fill_queue()
+            if self.active_rows and self.queue_limit > 1 and not self.logic.control.paused:
+                self.update_queue_progress()
 
     def finish_queue(self):
         if self.logic.control.cancelled:
@@ -776,6 +820,9 @@ class MainWindow(QMainWindow):
         self.finish_work()
 
     def finish_work(self):
+        self.tabs.setMinimumHeight(0)
+        for checkbox in self.parallel_checks:
+            checkbox.setEnabled(True)
         for row in self.movie_rows + self.episode_rows:
             row.resume_btn.setEnabled(True)
         self.browse_btn.setEnabled(True)

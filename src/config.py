@@ -14,6 +14,6 @@ HLS_HTTP_HEADERS = {
 }
 
 # Настройки обновления (для связи с GitHub)
-CURRENT_VERSION = "v1.2.1"
+CURRENT_VERSION = "v1.2.2"
 GITHUB_OWNER = "Alex410023"
 GITHUB_REPO = "Stream_Video_Downloader"

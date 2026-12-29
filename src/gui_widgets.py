@@ -1,12 +1,54 @@
 from collections import deque
 
-from PyQt6.QtCore import QPointF, QRectF, QThreadPool, QTime, QTimer, Qt
+from PyQt6.QtCore import QEasingCurve, QPointF, QRectF, QThreadPool, QTime, QTimer, Qt, QVariantAnimation
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextTable
-from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                             QSpinBox, QStyle, QStyleOptionComboBox, QTextBrowser, QTextEdit, QToolButton,
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
+                             QPushButton, QSizePolicy,
+                             QSpinBox, QStyle, QStyleOptionButton, QStyleOptionComboBox, QTextBrowser, QTextEdit, QToolButton,
                              QVBoxLayout, QWidget)
 from src.name_generator import generate_movie_name, generate_series_name
 from src.resolution_parser import ResolutionParser, is_hls_url
+
+
+class _ProgressName(QLabel):
+    def __init__(self, filename):
+        super().__init__(objectName="ProgressName", textFormat=Qt.TextFormat.PlainText)
+        self.filename = filename
+        self.setToolTip(filename)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setText(self.fontMetrics().elidedText(self.filename, Qt.TextElideMode.ElideMiddle, self.width()))
+
+
+class FileProgress(QWidget):
+    def __init__(self, filename):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        self.name = _ProgressName(filename)
+        self.details = QLabel(objectName="ProgressText")
+        self.percent_label = QLabel(objectName="ProgressPercent", alignment=Qt.AlignmentFlag.AlignRight)
+        self.percent_label.setMinimumWidth(self.percent_label.fontMetrics().horizontalAdvance("100%"))
+        header.addWidget(self.name, 1)
+        header.addWidget(self.details)
+        header.addWidget(self.percent_label)
+        layout.addLayout(header)
+        self.bar = QProgressBar(textVisible=False)
+        self.bar.setAccessibleName(filename)
+        layout.addWidget(self.bar)
+
+    def set_progress(self, percent, text):
+        self.percent = percent
+        if text:
+            self.details.setText(text)
+        self.bar.setRange(0, 100 if percent >= 0 else 0)
+        self.bar.setValue(max(0, percent))
+        self.percent_label.setText(f"{percent}%" if percent >= 0 else "—")
 
 
 class ActivityLog(QTextEdit):
@@ -102,6 +144,58 @@ def _paint_chevron(painter, center, direction, color):
     painter.drawPolyline(QPolygonF([
         QPointF(x - 3.5, y + offset), QPointF(x, y - offset), QPointF(x + 3.5, y + offset),
     ]))
+
+
+class ParallelSwitch(QCheckBox):
+    def __init__(self):
+        super().__init__("Параллельно (до 3)", objectName="ParallelSwitch")
+        self.setToolTip("Скачивать до трёх видео одновременно")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.slide = QVariantAnimation(self, duration=160)
+        self.slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.slide.setStartValue(0.0)
+        self.slide.setEndValue(1.0)
+        self.slide.valueChanged.connect(self.update)
+        self.toggled.connect(self.animate_switch)
+
+    def animate_switch(self, checked):
+        self.slide.setDirection(QVariantAnimation.Direction.Forward if checked else QVariantAnimation.Direction.Backward)
+        self.slide.start()
+
+    def set_colors(self, colors):
+        self.colors = colors
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        indicator = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+        track = QRectF(indicator).adjusted(3, 3, -3, -3)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        if not self.isEnabled():
+            painter.setOpacity(0.48)
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(self.colors["focus"]), 1.5))
+            painter.drawRoundedRect(track.adjusted(-2, -2, 2, 2), 12, 12)
+            painter.setPen(Qt.PenStyle.NoPen)
+
+        position = self.slide.currentValue()
+        neutral = QColor(self.colors["secondary"])
+        neutral.setAlpha(110 if self.underMouse() else 85)
+        painter.setBrush(neutral)
+        painter.drawRoundedRect(track, 10, 10)
+        painter.setOpacity(painter.opacity() * position)
+        painter.setBrush(QColor(self.colors["pressed" if self.isDown() else "accent"]))
+        painter.drawRoundedRect(track, 10, 10)
+        painter.setOpacity(1 if self.isEnabled() else 0.6)
+        knob = QRectF(track.left() + 2 + position * (track.width() - track.height()), track.top() + 2, 16, 16)
+        painter.setBrush(QColor(0, 0, 0, 40))
+        painter.drawEllipse(knob.translated(0, 1))
+        painter.setBrush(QColor("white"))
+        painter.drawEllipse(knob)
 
 
 class _QualityComboBox(QComboBox):

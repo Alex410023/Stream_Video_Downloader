@@ -34,9 +34,18 @@ QLabel[muted="true"] {{ color: {secondary}; }}
 QLabel#Brand {{ font-size: 17px; font-weight: 700; }}
 QLabel#NavSection {{ font-size: 11px; font-weight: 650; color: {secondary}; }}
 QLabel#PageTitle {{ font-size: 28px; font-weight: 600; }}
+QCheckBox#ParallelSwitch {{
+    color: {text}; font-size: 13px; font-weight: 500; spacing: 5px;
+    background: transparent; padding: 3px 6px;
+}}
+QCheckBox#ParallelSwitch:disabled {{ color: {disabled}; }}
+QCheckBox#ParallelSwitch::indicator {{
+    width: 40px; height: 26px; background: transparent; border: none;
+}}
 QLabel#CardTitle {{ font-size: 16px; font-weight: 650; }}
 QLabel#ActivityTitle, QLabel#FieldLabel {{ font-weight: 600; }}
 QLabel#ProgressText {{ color: {secondary}; font-size: 12px; }}
+QLabel#ProgressName, QLabel#ProgressPercent {{ font-size: 12px; font-weight: 600; }}
 QLabel#QueueStatus {{
     color: {selected_text}; background: {selection};
     border-radius: 8px; padding: 4px 8px; font-size: 11px; font-weight: 600;

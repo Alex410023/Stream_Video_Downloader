@@ -42,7 +42,7 @@ class DownloaderLogic:
         return item['video_url'], item.get('selected_height'), download_dir
 
     def start_download(self, item, download_dir, row, resume=False):
-        self._start(self._download, (item, download_dir, row, resume), "Ошибка загрузки")
+        self._start(self._download, (item, download_dir, row, resume), "Ошибка загрузки", row)
 
     def _download(self, item, download_dir, row, resume, on_log, on_progress, control):
         if resume:
@@ -72,14 +72,21 @@ class DownloaderLogic:
     def start_merge(self, video_path, sub_path, download_dir):
         self._start(merge_local_files, (video_path, sub_path, download_dir), "Ошибка объединения")
 
-    def _start(self, operation, inputs, error_label):
-        threading.Thread(target=self._run, args=(operation, inputs, error_label, self.control),
+    def _start(self, operation, inputs, error_label, row=None):
+        title = (row.filename.text().strip() or row.title.text()) if row is not None else ""
+        threading.Thread(target=self._run, args=(operation, inputs, error_label, self.control, row, title),
                          daemon=True).start()
 
-    def _run(self, operation, inputs, error_label, control):
+    def _run(self, operation, inputs, error_label, control, row, title):
+        def log(message, level):
+            self.on_log(f"{title} · {message}" if title else message, level)
+
+        def progress(percent, text):
+            self.on_progress(row, percent, text)
+
         status = 'error'
         try:
-            if operation(*inputs, self.on_log, self.on_progress, control):
+            if operation(*inputs, log, progress, control):
                 status = 'success'
         except DownloadCancelled:
             status = 'cancelled'
@@ -88,6 +95,6 @@ class DownloaderLogic:
                 status = 'cancelled'
             else:
                 detail = (getattr(error, 'stderr', None) or str(error)).strip()
-                self.on_log(f"{error_label}: {detail}", "error")
+                log(f"{error_label}: {detail}", "error")
         finally:
-            self.on_done(status)
+            self.on_done(row, status)
